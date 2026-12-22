@@ -1,0 +1,897 @@
+diff --git a/src/orca/say_all_presenter.py b/src/orca/say_all_presenter.py
+index 1c294c72f..f8e612f99 100644
+--- a/src/orca/say_all_presenter.py
++++ b/src/orca/say_all_presenter.py
+@@ -29,6 +29,7 @@
+ 
+ from __future__ import annotations
+ 
++import re
+ import unicodedata
+ from typing import TYPE_CHECKING
+ 
+@@ -72,6 +73,72 @@ if TYPE_CHECKING:
+     from .speech_generator import SpeechItem
+ 
+ 
++class _WordAlignment:
++    """Maps words in spoken Say All text to their offsets in the document text."""
++
++    # Speech marks give offsets in the text sent to the synthesizer. That differs from the
++    # document text whenever speech generation or an extension changes it, e.g. by adding a
++    # role, verbalizing punctuation, or applying a pronunciation dictionary. So each spoken
++    # word is looked for in the document text, a little after the previous one.
++    _SEARCH_WINDOW = 80
++
++    def __init__(self) -> None:
++        self._key: tuple[Any, ...] | None = None
++        self._text = ""
++        self._position = 0
++        self._last_span = (0, 0)
++        self._spans: dict[int, tuple[int, int]] = {}
++
++    def align(
++        self,
++        obj: Atspi.Accessible,
++        start_offset: int,
++        end_offset: int,
++        utterance: str,
++        spoken_start: int,
++        spoken_end: int,
++    ) -> tuple[int, int]:
++        """Returns the (start, end) of the spoken word, relative to start_offset."""
++
++        key = (obj, start_offset, end_offset, utterance)
++        if key != self._key:
++            self._key = key
++            self._text = AXText.get_substring(obj, start_offset, end_offset)
++            self._position = 0
++            self._last_span = (0, 0)
++            self._spans = {}
++
++        if self._text == utterance:
++            return spoken_start, spoken_end
++
++        if (span := self._spans.get(spoken_start)) is not None:
++            return span
++
++        span = self._find(utterance[spoken_start:spoken_end]) or self._last_span
++        self._spans[spoken_start] = span
++        self._last_span = span
++        return span
++
++    def _find(self, word: str) -> tuple[int, int] | None:
++        """Returns the span of word in the document text after the previous word, if found."""
++
++        start, end = 0, len(word)
++        while start < end and not word[start].isalnum():
++            start += 1
++        while end > start and not word[end - 1].isalnum():
++            end -= 1
++        if start == end:
++            return None
++
++        pattern = re.compile(re.escape(word[start:end]), re.IGNORECASE)
++        limit = self._position + self._SEARCH_WINDOW + end - start
++        if (match := pattern.search(self._text, self._position, limit)) is None:
++            return None
++
++        self._position = match.end()
++        return match.start(), match.end()
++
++
+ @gsettings_registry.get_registry().gsettings_schema("org.gnome.Orca.SayAll", name="say-all")
+ class SayAllPresenter(Extension):
+     """Module for commands related to the current accessible object."""
+@@ -97,6 +164,7 @@ class SayAllPresenter(Extension):
+         self._current_context: speechserver.SayAllContext | None = None
+         self._prior_obj: Atspi.Accessible | None = None
+         self._say_all_is_running: bool = False
++        self._word_alignment = _WordAlignment()
+         super().__init__()
+ 
+     def _get_commands(self) -> list[Command]:
+@@ -142,6 +210,7 @@ class SayAllPresenter(Extension):
+         self._current_context = None
+         self._prior_obj = None
+         self._say_all_is_running = False
++        self._word_alignment = _WordAlignment()
+ 
+         tokens = [
+             "SAY ALL PRESENTER: say_all. Script:",
+@@ -165,11 +234,27 @@ class SayAllPresenter(Extension):
+ 
+         focus_manager.get_manager().emit_region_changed(obj, mode=ActivePresentationMode.SAY_ALL)
+         speech_presenter.get_presenter().say_all(
+-            self._iter_say_all_contexts(obj, offset),
++            self._stop_on_error(self._iter_say_all_contexts(obj, offset)),
+             self._progress_callback,
+         )
+         return True
+ 
++    def _stop_on_error(
++        self,
++        iterator: Generator[list[speechserver.SayAllContext | ACSS], None, None],
++    ) -> Generator[list[speechserver.SayAllContext | ACSS], None, None]:
++        """Yields from iterator, stopping Say All if it raises."""
++
++        # Otherwise the error ends Say All while leaving Orca in Say All mode, causing scripts
++        # to ignore focus changes until the user switches apps.
++        try:
++            yield from iterator
++        except Exception as error:  # pylint: disable=broad-exception-caught
++            tokens = ["SAY ALL PRESENTER: Stopping Say All due to exception:", error]
++            debug.print_tokens(debug.LEVEL_WARNING, tokens, True)
++            debug.print_exception(debug.LEVEL_WARNING)
++            self.stop()
++
+     @dbus_service.command
+     def rewind(
+         self,
+@@ -220,6 +305,7 @@ class SayAllPresenter(Extension):
+         self._current_context = None
+         self._prior_obj = None
+         self._say_all_is_running = False
++        self._word_alignment = _WordAlignment()
+         focus_manager.get_manager().reset_active_mode("SAY ALL PRESENTER: Stopped Say All.")
+ 
+     def _parse_utterances(
+@@ -584,15 +670,39 @@ class SayAllPresenter(Extension):
+         self.say_all(self._script, obj=next_obj, offset=next_offset)
+         return True
+ 
++    def _align_to_spoken_word(self, context: speechserver.SayAllContext) -> None:
++        """Converts the current offsets of context from spoken text to document text."""
++
++        if context.current_end_offset is None:
++            return
++
++        span = self._word_alignment.align(
++            context.obj,
++            context.start_offset,
++            context.end_offset,
++            context.utterance,
++            context.current_offset - context.start_offset,
++            context.current_end_offset - context.start_offset,
++        )
++        context.current_offset = context.start_offset + span[0]
++        context.current_end_offset = context.start_offset + span[1]
++
+     def _progress_callback(  # pylint: disable=too-many-return-statements
+         self, context: speechserver.SayAllContext, progress_type: int
+     ) -> None:
+         self._current_context = context
+         self._say_all_is_running = True
+ 
++        assert self._script is not None, "Script must be set before calling _progress_callback."
++
+         if progress_type == speechserver.SayAllContext.PROGRESS:
++            self._align_to_spoken_word(context)
+             if AXUtilities.character_at_offset_is_eoc(context.obj, context.current_offset):
+                 return
++            # Keep the caret on the word being spoken, so that pausing leaves it on that word.
++            self._script.utilities.set_caret_offset(
++                context.obj, context.current_offset, reason=CaretSetReason.SAY_ALL_COMMAND
++            )
+             focus_manager.get_manager().emit_region_changed(
+                 context.obj,
+                 context.current_offset,
+@@ -601,9 +711,8 @@ class SayAllPresenter(Extension):
+             )
+             return
+ 
+-        assert self._script is not None, "Script must be set before calling _progress_callback."
+-
+         if progress_type == speechserver.SayAllContext.INTERRUPTED:
++            self._align_to_spoken_word(context)
+             tokens = ["SAY ALL PROGRESS CALLBACK: Interrupted", context]
+             debug.print_tokens(debug.LEVEL_INFO, tokens, timestamp=True)
+             manager = input_event_manager.get_manager()
+diff --git a/src/orca/script_utilities.py b/src/orca/script_utilities.py
+index 8c67e73a1..ad28496f7 100644
+--- a/src/orca/script_utilities.py
++++ b/src/orca/script_utilities.py
+@@ -746,26 +746,33 @@ class Utilities:
+         if obj is None:
+             _root, obj, offset = focus_manager.get_manager().resolve_caret_position(self._script)
+ 
+-        prev_offset = offset - 1
+-        if skip_space:
+-            while prev_offset >= 0:
+-                char = AXText.get_character_at_offset(obj, prev_offset)[0]
+-                if char and not char.isspace():
+-                    break
+-                prev_offset -= 1
+-
+-        if prev_offset >= 0:
+-            return obj, prev_offset
+-
+-        if prev_obj := self.find_previous_object(obj, restrict_to):
+-            length = AXText.get_character_count(prev_obj)
+-            if prev_obj != obj and not length and not skip_space:
++        # Iterate rather than recurse: documents can contain thousands of consecutive empty
++        # objects, e.g. blank paragraphs, or paragraphs LibreOffice has not yet laid out.
++        seen = {obj}
++        while True:
++            prev_offset = offset - 1
++            if skip_space:
++                while prev_offset >= 0:
++                    char = AXText.get_character_at_offset(obj, prev_offset)[0]
++                    if char and not char.isspace():
++                        break
++                    prev_offset -= 1
++
++            if prev_offset >= 0:
++                return obj, prev_offset
++
++            prev_obj = self.find_previous_object(obj, restrict_to)
++            if not prev_obj:
++                return None, -1
++            if prev_obj in seen:
++                tokens = ["SCRIPT UTILITIES: Circular previous object chain at", prev_obj]
++                debug.print_tokens(debug.LEVEL_INFO, tokens, True)
++                return None, -1
++            seen.add(prev_obj)
++
++            if prev_obj != obj and not AXText.get_character_count(prev_obj) and not skip_space:
+                 return prev_obj, 0
+-            return self.previous_context(
+-                prev_obj, length, skip_space=skip_space, restrict_to=restrict_to
+-            )
+-
+-        return None, -1
++            obj, offset = prev_obj, AXText.get_character_count(prev_obj)
+ 
+     def next_context(
+         self,
+@@ -782,23 +789,34 @@ class Utilities:
+             _root, obj, offset = focus_manager.get_manager().resolve_caret_position(self._script)
+ 
+         next_offset = offset if include_current else offset + 1
+-        character_count = AXText.get_character_count(obj)
+-        if skip_space:
+-            while next_offset <= character_count:
+-                char = AXText.get_character_at_offset(obj, next_offset)[0]
+-                if char and not char.isspace():
+-                    break
+-                next_offset += 1
+-
+-        if next_offset <= character_count:
+-            return obj, next_offset
+-
+-        if next_obj := self.find_next_object(obj, restrict_to):
+-            if next_obj != obj and not skip_space and not AXText.get_character_count(next_obj):
+-                return next_obj, 0
+-            return self.next_context(next_obj, -1, skip_space=skip_space, restrict_to=restrict_to)
+ 
+-        return None, -1
++        # Iterate rather than recurse: documents can contain thousands of consecutive empty
++        # objects, e.g. blank paragraphs, or paragraphs LibreOffice has not yet laid out.
++        seen = {obj}
++        while True:
++            if skip_space:
++                character_count = AXText.get_character_count(obj)
++                while next_offset <= character_count:
++                    char = AXText.get_character_at_offset(obj, next_offset)[0]
++                    if char and not char.isspace():
++                        break
++                    next_offset += 1
++
++            if next_offset <= AXText.get_character_count(obj):
++                return obj, next_offset
++
++            next_obj = self.find_next_object(obj, restrict_to)
++            if not next_obj:
++                return None, -1
++            if next_obj in seen:
++                tokens = ["SCRIPT UTILITIES: Circular next object chain at", next_obj]
++                debug.print_tokens(debug.LEVEL_INFO, tokens, True)
++                return None, -1
++            seen.add(next_obj)
++
++            if next_obj != obj and not AXText.get_character_count(next_obj) and not skip_space:
++                return next_obj, 0
++            obj, next_offset = next_obj, 0
+ 
+     def first_context(self, obj: Atspi.Accessible, offset: int) -> tuple[Atspi.Accessible, int]:
+         """Returns the first reading position at or after obj and offset."""
+diff --git a/src/orca/scripts/apps/soffice/script_utilities.py b/src/orca/scripts/apps/soffice/script_utilities.py
+index b32f3be2b..4f52cb5ea 100644
+--- a/src/orca/scripts/apps/soffice/script_utilities.py
++++ b/src/orca/scripts/apps/soffice/script_utilities.py
+@@ -35,7 +35,7 @@ from orca.ax_object import AXObject
+ from orca.ax_table import AXTable
+ from orca.ax_text import AXText
+ from orca.ax_utilities import AXUtilities
+-from orca.enums import TextUnit
++from orca.enums import CaretSetReason, TextUnit
+ 
+ if TYPE_CHECKING:
+     import gi
+@@ -101,6 +101,49 @@ class Utilities(script_utilities.Utilities):
+ 
+         return AXUtilities.is_application(parent)
+ 
++    def _ensure_text_is_laid_out(self, obj: Atspi.Accessible | None) -> None:
++        """Moves the caret into obj during Say All if Writer has not laid out its text yet."""
++
++        # Writer reports no text for off-screen paragraphs that have not been laid out (e.g. in a
++        # long document, everything a few pages beyond the view). Say All would then skip all of
++        # them. Moving the caret into the paragraph makes Writer lay it out. Say All moves the
++        # caret back to the text being spoken before speaking it. Paragraphs in view are not
++        # excluded: this must not depend on Writer keeping the showing state current, and moving
++        # the caret into a paragraph which really is empty does no harm.
++        if (
++            obj is None
++            or not focus_manager.get_manager().in_say_all()
++            or not AXObject.supports_text(obj)
++            or AXText.get_character_count(obj)
++        ):
++            return
++
++        tokens = ["SOFFICE: Moving caret into", obj, "so that its text is laid out."]
++        debug.print_tokens(debug.LEVEL_INFO, tokens, True)
++        self.set_caret_offset(obj, 0, reason=CaretSetReason.SAY_ALL_COMMAND)
++
++    def find_next_object(
++        self,
++        obj: Atspi.Accessible,
++        restrict_to: Atspi.Accessible | None = None,
++    ) -> Atspi.Accessible | None:
++        """Finds the object after this one."""
++
++        next_obj = super().find_next_object(obj, restrict_to)
++        self._ensure_text_is_laid_out(next_obj)
++        return next_obj
++
++    def find_previous_object(
++        self,
++        obj: Atspi.Accessible,
++        restrict_to: Atspi.Accessible | None = None,
++    ) -> Atspi.Accessible | None:
++        """Finds the object before this one."""
++
++        prev_obj = super().find_previous_object(obj, restrict_to)
++        self._ensure_text_is_laid_out(prev_obj)
++        return prev_obj
++
+     def speak_selected_cell_range(self, obj: Atspi.Accessible) -> bool:
+         """Speaks the selected cell range."""
+ 
+diff --git a/tests/unit_tests/test_say_all_presenter.py b/tests/unit_tests/test_say_all_presenter.py
+index a106cddc9..ece674ffa 100644
+--- a/tests/unit_tests/test_say_all_presenter.py
++++ b/tests/unit_tests/test_say_all_presenter.py
+@@ -167,6 +167,7 @@ class TestSayAllPresenter:
+ 
+         essential_modules["orca.AXObject"].supports_collection.return_value = True
+         essential_modules["orca.AXUtilities"].is_heading.return_value = False
++        essential_modules["orca.ax_text"].AXText.get_substring.return_value = "spoken document text"
+ 
+         from orca import gsettings_registry
+ 
+@@ -410,6 +411,9 @@ class TestSayAllPresenter:
+         mock_context.obj = test_context.Mock()
+         mock_context.current_offset = 5
+         mock_context.current_end_offset = 10
++        mock_context.start_offset = 0
++        mock_context.end_offset = 20
++        mock_context.utterance = "spoken document text"
+ 
+         from orca.ax_utilities import AXUtilities
+ 
+@@ -443,6 +447,9 @@ class TestSayAllPresenter:
+         mock_context.obj = test_context.Mock()
+         mock_context.current_offset = 5
+         mock_context.current_end_offset = 10
++        mock_context.start_offset = 0
++        mock_context.end_offset = 20
++        mock_context.utterance = "spoken document text"
+ 
+         from orca.ax_utilities import AXUtilities
+ 
+@@ -481,6 +488,9 @@ class TestSayAllPresenter:
+         mock_context.obj = test_context.Mock()
+         mock_context.current_offset = 5
+         mock_context.current_end_offset = 10
++        mock_context.start_offset = 0
++        mock_context.end_offset = 20
++        mock_context.utterance = "spoken document text"
+ 
+         from orca.ax_utilities import AXUtilities
+ 
+@@ -537,6 +547,9 @@ class TestSayAllPresenter:
+         mock_context.obj = test_context.Mock()
+         mock_context.current_offset = 5
+         mock_context.current_end_offset = 10
++        mock_context.start_offset = 0
++        mock_context.end_offset = 20
++        mock_context.utterance = "spoken document text"
+ 
+         focus_manager_mock = essential_modules["orca.focus_manager"]
+         focus_instance = test_context.Mock()
+@@ -582,6 +595,9 @@ class TestSayAllPresenter:
+         mock_context.obj = test_context.Mock()
+         mock_context.current_offset = 5
+         mock_context.current_end_offset = 10
++        mock_context.start_offset = 0
++        mock_context.end_offset = 20
++        mock_context.utterance = "spoken document text"
+ 
+         focus_instance = test_context.Mock()
+         test_context.patch_object(fm, "get_manager", return_value=focus_instance)
+@@ -642,3 +658,168 @@ class TestSayAllPresenter:
+         manager_instance.reset_active_mode.assert_called_once_with(
+             "SAY ALL PRESENTER: Stopped Say All.",
+         )
++
++
++    def test_stop_from_empty_state(self, test_context: OrcaTestContext) -> None:
++        """Test SayAllPresenter.stop works correctly when already in empty state."""
++
++        essential_modules = self._setup_dependencies(test_context)
++        from orca.say_all_presenter import SayAllPresenter
++
++        presenter = SayAllPresenter()
++        assert not presenter._contexts
++        assert not presenter._contents
++        assert presenter._current_context is None
++        assert presenter._say_all_is_running is False
++
++        focus_manager_mock = essential_modules["orca.focus_manager"]
++        manager_instance = test_context.Mock()
++        focus_manager_mock.get_manager.return_value = manager_instance
++
++        presenter.stop()
++
++        assert not presenter._contexts
++        assert not presenter._contents
++        assert presenter._current_context is None
++        assert presenter._say_all_is_running is False
++        manager_instance.reset_active_mode.assert_called_once()
++
++    def test_stop_on_error_stops_say_all_when_iterator_raises(
++        self, test_context: OrcaTestContext
++    ) -> None:
++        """Test an exception while generating Say All content stops Say All."""
++
++        essential_modules = self._setup_dependencies(test_context)
++        from orca.say_all_presenter import SayAllPresenter
++
++        presenter = SayAllPresenter()
++        presenter._say_all_is_running = True
++        manager_instance = test_context.Mock()
++        essential_modules["orca.focus_manager"].get_manager.return_value = manager_instance
++
++        def failing_iterator():
++            yield ["context", "voice"]
++            raise RecursionError("maximum recursion depth exceeded")
++
++        assert list(presenter._stop_on_error(failing_iterator())) == [["context", "voice"]]
++        assert presenter._say_all_is_running is False
++        manager_instance.reset_active_mode.assert_called_once_with(
++            "SAY ALL PRESENTER: Stopped Say All.",
++        )
++
++    def test_stop_on_error_does_not_stop_say_all_when_closed(
++        self, test_context: OrcaTestContext
++    ) -> None:
++        """Test discarding an unfinished Say All iterator does not stop a newer Say All."""
++
++        essential_modules = self._setup_dependencies(test_context)
++        from orca.say_all_presenter import SayAllPresenter
++
++        presenter = SayAllPresenter()
++        manager_instance = test_context.Mock()
++        essential_modules["orca.focus_manager"].get_manager.return_value = manager_instance
++
++        def endless_iterator():
++            while True:
++                yield ["context", "voice"]
++
++        guarded = presenter._stop_on_error(endless_iterator())
++        next(guarded)
++        guarded.close()
++        manager_instance.reset_active_mode.assert_not_called()
++
++    def _make_alignment(self, test_context: OrcaTestContext, document_text: str):
++        """Returns a _WordAlignment and an aligner for spoken text against document_text."""
++
++        essential_modules = self._setup_dependencies(test_context)
++        essential_modules["orca.ax_text"].AXText.get_substring.return_value = document_text
++        from orca.say_all_presenter import _WordAlignment
++
++        alignment = _WordAlignment()
++        obj = test_context.Mock()
++
++        def align(spoken: str, word: str, occurrence: int = 0) -> tuple[int, int]:
++            start = -1
++            for _ in range(occurrence + 1):
++                start = spoken.index(word, start + 1)
++            return alignment.align(obj, 0, len(document_text), spoken, start, start + len(word))
++
++        return align
++
++    def test_word_alignment_uses_mark_offsets_when_text_is_unchanged(
++        self, test_context: OrcaTestContext
++    ) -> None:
++        """Test spoken offsets are used directly when speech is the document text."""
++
++        align = self._make_alignment(test_context, "The cat sat.")
++        assert align("The cat sat.", "cat") == (4, 7)
++
++    def test_word_alignment_skips_words_added_by_speech(
++        self, test_context: OrcaTestContext
++    ) -> None:
++        """Test words which are not in the document keep the caret on the previous word."""
++
++        align = self._make_alignment(test_context, "Hello, world.")
++        spoken = "Hello comma world period"
++        assert align(spoken, "Hello") == (0, 5)
++        assert align(spoken, "comma") == (0, 5)
++        assert align(spoken, "world") == (7, 12)
++        assert align(spoken, "period") == (7, 12)
++
++    def test_word_alignment_ignores_prefix_and_case(self, test_context: OrcaTestContext) -> None:
++        """Test a generated prefix and case differences do not throw off the alignment."""
++
++        align = self._make_alignment(test_context, "Chapter one, Chapter TWO")
++        spoken = "heading level 2 chapter one, chapter two"
++        assert align(spoken, "heading") == (0, 0)
++        assert align(spoken, "chapter") == (0, 7)
++        assert align(spoken, "one,") == (8, 11)
++        assert align(spoken, "chapter", occurrence=1) == (13, 20)
++        assert align(spoken, "two") == (21, 24)
++
++    def test_word_alignment_repeats_result_for_same_word(
++        self, test_context: OrcaTestContext
++    ) -> None:
++        """Test aligning the same spoken word again, as on interruption, gives the same span."""
++
++        align = self._make_alignment(test_context, "one two one two")
++        spoken = "ONE TWO ONE TWO!"
++        assert align(spoken, "ONE") == (0, 3)
++        assert align(spoken, "TWO") == (4, 7)
++        assert align(spoken, "ONE", occurrence=1) == (8, 11)
++        assert align(spoken, "TWO", occurrence=1) == (12, 15)
++        assert align(spoken, "TWO", occurrence=1) == (12, 15)
++
++    def test_word_alignment_does_not_jump_far_ahead(self, test_context: OrcaTestContext) -> None:
++        """Test a spoken word is only matched near the previous one."""
++
++        document_text = "start " + "x" * 200 + " later"
++        align = self._make_alignment(test_context, document_text)
++        spoken = "start later"
++        assert align(spoken, "start") == (0, 5)
++        assert align(spoken, "later") == (0, 5)
++
++    def test_progress_moves_caret_to_spoken_word(self, test_context: OrcaTestContext) -> None:
++        """Test each spoken word moves the caret to that word in the document."""
++
++        essential_modules = self._setup_dependencies(test_context)
++        essential_modules["orca.ax_text"].AXText.get_substring.return_value = "Chapter one"
++        from orca import speechserver
++        from orca.ax_utilities import AXUtilities
++        from orca.enums import CaretSetReason
++        from orca.say_all_presenter import SayAllPresenter
++
++        test_context.patch_object(AXUtilities, "character_at_offset_is_eoc", return_value=False)
++        presenter = SayAllPresenter()
++        presenter._script = test_context.Mock()
++        obj = test_context.Mock()
++        spoken = "heading Chapter one"
++        context = speechserver.SayAllContext(obj, spoken, 100, 111)
++        context.current_offset = 100 + spoken.index("one")
++        context.current_end_offset = context.current_offset + 3
++
++        presenter._progress_callback(context, speechserver.SayAllContext.PROGRESS)
++
++        presenter._script.utilities.set_caret_offset.assert_called_once_with(
++            obj, 108, reason=CaretSetReason.SAY_ALL_COMMAND
++        )
+diff --git a/tests/unit_tests/test_script_utilities_context.py b/tests/unit_tests/test_script_utilities_context.py
+new file mode 100644
+index 000000000..ff8a1d570
+--- /dev/null
++++ b/tests/unit_tests/test_script_utilities_context.py
+@@ -0,0 +1,125 @@
++# Unit tests for the caret context walkers in script_utilities.py.
++#
++# This library is free software; you can redistribute it and/or
++# modify it under the terms of the GNU Lesser General Public
++# License as published by the Free Software Foundation; either
++# version 2.1 of the License, or (at your option) any later version.
++#
++# This library is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++# Lesser General Public License for more details.
++#
++# You should have received a copy of the GNU Lesser General Public
++# License along with this library; if not, write to the
++# Free Software Foundation, Inc., Franklin Street, Fifth Floor,
++# Boston MA  02110-1301 USA.
++
++# pylint: disable=import-outside-toplevel
++# pylint: disable=protected-access
++
++"""Unit tests for the caret context walkers in script_utilities.py."""
++
++from __future__ import annotations
++
++import itertools
++from typing import TYPE_CHECKING
++
++import pytest
++
++if TYPE_CHECKING:
++    from .orca_test_context import OrcaTestContext
++
++
++@pytest.mark.unit
++class TestContextWalkers:
++    """Tests Utilities.next_context and Utilities.previous_context."""
++
++    # Well past Python's default recursion limit of 1000.
++    EMPTY_OBJECT_COUNT = 3000
++
++    def _make_utilities(self, test_context: OrcaTestContext, texts: list[str], links: dict):
++        """Returns (utilities, objects) where objects[i] has text texts[i]."""
++
++        essential_modules = test_context.setup_shared_dependencies(["orca.ax_text"])
++        from orca import script_utilities
++
++        objects = [f"obj{i}" for i in range(len(texts))]
++        text_for = dict(zip(objects, texts, strict=True))
++        ax_text = essential_modules["orca.ax_text"].AXText
++        ax_text.get_character_count.side_effect = lambda obj: len(text_for[obj])
++        ax_text.get_character_at_offset.side_effect = lambda obj, offset: (
++            text_for[obj][offset : offset + 1],
++            offset,
++            offset + 1,
++        )
++        test_context.patch_object(script_utilities, "AXText", new=ax_text)
++
++        utilities = script_utilities.Utilities.__new__(script_utilities.Utilities)
++        next_of = links.get("next", dict(itertools.pairwise(objects)))
++        prev_of = links.get("previous", {b: a for a, b in itertools.pairwise(objects)})
++        utilities.find_next_object = lambda obj, _restrict_to=None: next_of.get(obj)
++        utilities.find_previous_object = lambda obj, _restrict_to=None: prev_of.get(obj)
++        return utilities, objects
++
++    def test_next_context_crosses_many_empty_objects(self, test_context: OrcaTestContext) -> None:
++        """Test next_context skips thousands of empty objects without recursing."""
++
++        texts = ["Start."] + [""] * self.EMPTY_OBJECT_COUNT + ["End."]
++        utilities, objects = self._make_utilities(test_context, texts, {})
++
++        result = utilities.next_context(objects[0], len(texts[0]) - 1, skip_space=True)
++        assert result == (objects[-1], 0)
++
++    def test_previous_context_crosses_many_empty_objects(
++        self, test_context: OrcaTestContext
++    ) -> None:
++        """Test previous_context skips thousands of empty objects without recursing."""
++
++        texts = ["Start."] + [""] * self.EMPTY_OBJECT_COUNT + ["End."]
++        utilities, objects = self._make_utilities(test_context, texts, {})
++
++        result = utilities.previous_context(objects[-1], 0, skip_space=True)
++        assert result == (objects[0], len(texts[0]) - 1)
++
++    def test_next_context_stops_at_empty_object_without_skip_space(
++        self, test_context: OrcaTestContext
++    ) -> None:
++        """Test next_context still returns the first empty object when not skipping space."""
++
++        utilities, objects = self._make_utilities(test_context, ["Start.", "", "End."], {})
++
++        assert utilities.next_context(objects[0], 6) == (objects[1], 0)
++
++    def test_next_context_skips_whitespace_into_next_object(
++        self, test_context: OrcaTestContext
++    ) -> None:
++        """Test next_context skips whitespace-only objects when skipping space."""
++
++        texts = ["Start.", "  ", "\xa0", "End."]
++        utilities, objects = self._make_utilities(test_context, texts, {})
++
++        assert utilities.next_context(objects[0], 5, skip_space=True) == (objects[3], 0)
++
++    def test_next_context_returns_none_at_end(self, test_context: OrcaTestContext) -> None:
++        """Test next_context returns (None, -1) when there is nothing after obj."""
++
++        utilities, objects = self._make_utilities(test_context, ["Start.", ""], {})
++
++        assert utilities.next_context(objects[0], 5, skip_space=True) == (None, -1)
++
++    def test_next_context_stops_on_circular_chain(self, test_context: OrcaTestContext) -> None:
++        """Test next_context gives up rather than looping when objects flow in a circle."""
++
++        links = {"next": {"obj0": "obj1", "obj1": "obj2", "obj2": "obj1"}}
++        utilities, objects = self._make_utilities(test_context, ["Start.", "", ""], links)
++
++        assert utilities.next_context(objects[0], 5, skip_space=True) == (None, -1)
++
++    def test_previous_context_stops_on_circular_chain(self, test_context: OrcaTestContext) -> None:
++        """Test previous_context gives up rather than looping when objects flow in a circle."""
++
++        links = {"previous": {"obj2": "obj1", "obj1": "obj2"}}
++        utilities, objects = self._make_utilities(test_context, ["", "", "End."], links)
++
++        assert utilities.previous_context(objects[2], 0, skip_space=True) == (None, -1)
+diff --git a/tests/unit_tests/test_soffice_script_utilities.py b/tests/unit_tests/test_soffice_script_utilities.py
+new file mode 100644
+index 000000000..bcfbec90d
+--- /dev/null
++++ b/tests/unit_tests/test_soffice_script_utilities.py
+@@ -0,0 +1,169 @@
++# Unit tests for scripts/apps/soffice/script_utilities.py.
++#
++# This library is free software; you can redistribute it and/or
++# modify it under the terms of the GNU Lesser General Public
++# License as published by the Free Software Foundation; either
++# version 2.1 of the License, or (at your option) any later version.
++#
++# This library is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++# Lesser General Public License for more details.
++#
++# You should have received a copy of the GNU Lesser General Public
++# License along with this library; if not, write to the
++# Free Software Foundation, Inc., Franklin Street, Fifth Floor,
++# Boston MA  02110-1301 USA.
++
++# pylint: disable=import-outside-toplevel
++# pylint: disable=protected-access
++
++"""Unit tests for scripts/apps/soffice/script_utilities.py."""
++
++from __future__ import annotations
++
++import importlib.util
++import sys
++from pathlib import Path
++from typing import TYPE_CHECKING
++
++import pytest
++
++if TYPE_CHECKING:
++    from unittest.mock import MagicMock
++
++    from .orca_test_context import OrcaTestContext
++
++
++@pytest.mark.unit
++class TestSofficeTextLayout:
++    """Tests that Say All makes Writer lay out off-screen paragraphs."""
++
++    def _setup_dependencies(self, test_context: OrcaTestContext) -> dict[str, MagicMock]:
++        """Set up mocks for soffice script_utilities dependencies."""
++
++        essential_modules = test_context.setup_shared_dependencies(
++            [
++                "orca.caret_navigator",
++                "orca.presentation_manager",
++                "orca.script_utilities",
++                "orca.ax_table",
++                "orca.ax_text",
++                "orca.ax_utilities",
++            ]
++        )
++
++        class BaseUtilities:
++            """Minimal base class for importing soffice utilities."""
++
++            def __init__(self, script) -> None:
++                self._script = script
++                self.next_objects: dict[str, str] = {}
++                self.previous_objects: dict[str, str] = {}
++
++            def find_next_object(self, obj, _restrict_to=None):
++                return self.next_objects.get(obj)
++
++            def find_previous_object(self, obj, _restrict_to=None):
++                return self.previous_objects.get(obj)
++
++            def set_caret_offset(self, obj, offset, *, reason) -> None:
++                pass
++
++        essential_modules["orca.script_utilities"].Utilities = BaseUtilities
++        return essential_modules
++
++    @staticmethod
++    def _load_module():
++        """Loads the soffice script_utilities module without importing the soffice package."""
++
++        module_name = "tests.unit_tests._soffice_script_utilities_under_test"
++        module_path = (
++            Path(__file__).resolve().parents[2]
++            / "src/orca/scripts/apps/soffice/script_utilities.py"
++        )
++        spec = importlib.util.spec_from_file_location(module_name, module_path)
++        assert spec is not None
++        assert spec.loader is not None
++        module = importlib.util.module_from_spec(spec)
++        sys.modules[module_name] = module
++        spec.loader.exec_module(module)
++        return module
++
++    def _make_utilities(
++        self,
++        test_context: OrcaTestContext,
++        *,
++        in_say_all: bool = True,
++        character_count: int = 0,
++    ):
++        """Returns (utilities, set_caret_offset mock) with one link from obj0 to obj1."""
++
++        essential_modules = self._setup_dependencies(test_context)
++        module = self._load_module()
++        focus_manager = essential_modules["orca.focus_manager"].get_manager.return_value
++        focus_manager.in_say_all.return_value = in_say_all
++        test_context.patch_object(module.AXObject, "supports_text", return_value=True)
++        test_context.patch_object(
++            module.AXText, "get_character_count", return_value=character_count
++        )
++
++        utilities = module.Utilities(test_context.Mock())
++        utilities.next_objects = {"obj0": "obj1"}
++        utilities.previous_objects = {"obj1": "obj0"}
++        set_caret_offset = test_context.patch_object(utilities, "set_caret_offset")
++        return utilities, set_caret_offset, module
++
++    def test_find_next_object_lays_out_empty_paragraph(self, test_context: OrcaTestContext) -> None:
++        """Test Say All moves the caret into a paragraph Writer reports as empty."""
++
++        utilities, set_caret_offset, module = self._make_utilities(test_context)
++
++        assert utilities.find_next_object("obj0") == "obj1"
++        set_caret_offset.assert_called_once_with(
++            "obj1", 0, reason=module.CaretSetReason.SAY_ALL_COMMAND
++        )
++
++    def test_find_previous_object_lays_out_empty_paragraph(
++        self, test_context: OrcaTestContext
++    ) -> None:
++        """Test Say All rewind also lays out a paragraph Writer reports as empty."""
++
++        utilities, set_caret_offset, module = self._make_utilities(test_context)
++
++        assert utilities.find_previous_object("obj1") == "obj0"
++        set_caret_offset.assert_called_once_with(
++            "obj0", 0, reason=module.CaretSetReason.SAY_ALL_COMMAND
++        )
++
++    @pytest.mark.parametrize(
++        "in_say_all, character_count",
++        [
++            pytest.param(False, 0, id="not_in_say_all"),
++            pytest.param(True, 12, id="has_text"),
++        ],
++    )
++    def test_find_next_object_leaves_caret_alone(
++        self,
++        test_context: OrcaTestContext,
++        in_say_all: bool,
++        character_count: int,
++    ) -> None:
++        """Test the caret only moves for empty paragraphs during Say All."""
++
++        utilities, set_caret_offset, _module = self._make_utilities(
++            test_context,
++            in_say_all=in_say_all,
++            character_count=character_count,
++        )
++
++        assert utilities.find_next_object("obj0") == "obj1"
++        set_caret_offset.assert_not_called()
++
++    def test_find_next_object_handles_end_of_document(self, test_context: OrcaTestContext) -> None:
++        """Test there is nothing to lay out when there is no next object."""
++
++        utilities, set_caret_offset, _module = self._make_utilities(test_context)
++
++        assert utilities.find_next_object("obj1") is None
++        set_caret_offset.assert_not_called()

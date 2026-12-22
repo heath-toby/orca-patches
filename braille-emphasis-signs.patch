@@ -1,0 +1,567 @@
+diff --git a/docs/gsettings-schemas.md b/docs/gsettings-schemas.md
+index 53a9f55d7..b44d5a96b 100644
+--- a/docs/gsettings-schemas.md
++++ b/docs/gsettings-schemas.md
+@@ -101,6 +101,7 @@ These operations also work at the profile level:
+ | `rolename-style` | `enum`<br>`VerbosityLevel` | `'verbose'` | Braille rolename style (brief, verbose) |
+ | `selector-indicator` | `enum`<br>`BrailleIndicator` | `'dots78'` | Braille selector indicator style (none, dot7, dot8, dots78) |
+ | `text-attributes-indicator` | `enum`<br>`BrailleIndicator` | `'none'` | Braille text attributes indicator style (none, dot7, dot8, dots78) |
++| `use-emphasis-signs` | `b` | `false` | Use the contraction table's braille signs for bold, italic, and underline |
+ | `verbosity-level` | `enum`<br>`VerbosityLevel` | `'verbose'` | Braille verbosity level (brief, verbose) |
+ | `word-wrap` | `b` | `false` | Enable braille word wrap |
+ 
+diff --git a/docs/remote-controller-commands.md b/docs/remote-controller-commands.md
+index 67a3586b1..45762cdd3 100644
+--- a/docs/remote-controller-commands.md
++++ b/docs/remote-controller-commands.md
+@@ -75,6 +75,7 @@ These commands are available directly on the main service object at `/org/gnome/
+ - **`RolenameStyle`** (`s`, read/write): The current rolename style for object presentation.
+ - **`SelectorIndicator`** (`s`, read/write): The braille selector indicator style.
+ - **`TextAttributesIndicator`** (`s`, read/write): The braille text attributes indicator style.
++- **`UseEmphasisSigns`** (`b`, read/write): Whether contracted braille uses the table's signs for formatting.
+ - **`VerbosityLevel`** (`s`, read/write): The braille verbosity level for object presentation.
+ - **`WordWrapIsEnabled`** (`b`, read/write): Whether braille word wrap is enabled.
+ 
+diff --git a/help/C/features_braille_display_settings.page b/help/C/features_braille_display_settings.page
+index fe957c476..a60d89321 100644
+--- a/help/C/features_braille_display_settings.page
++++ b/help/C/features_braille_display_settings.page
+@@ -102,6 +102,15 @@
+               Dot 8, Dots 7 and 8.
+             </p>
+           </item>
++          <item>
++            <p>
++              <gui>Use braille signs for formatting when supported (contracted braille only)</gui>:
++              When contracted braille is enabled, controls whether bold, italic, and underlined
++              text is shown with the braille signs defined by the contraction table, such as
++              dots 4-5 followed by dot 2 for bold in Unified English Braille. Formatting the
++              table has no sign for is marked with the text attributes indicator. Default: off.
++            </p>
++          </item>
+         </list>
+       </item>
+     </list>
+diff --git a/src/orca/braille.py b/src/orca/braille.py
+index 0b93144d2..d2a8c27a3 100644
+--- a/src/orca/braille.py
++++ b/src/orca/braille.py
+@@ -376,6 +376,7 @@ class _BrailleState:
+     selector_indicator: int = 0xC0  # dots 7 and 8
+     link_indicator: int = 0xC0  # dots 7 and 8
+     text_attributes_indicator: int = 0x00  # none
++    use_emphasis_signs: bool = False
+ 
+ 
+ _STATE = _BrailleState(brlapi_available=_BRLAPI_AVAILABLE)
+@@ -460,6 +461,12 @@ def set_text_attributes_indicator(value: int) -> None:
+     _STATE.text_attributes_indicator = value
+ 
+ 
++def set_use_emphasis_signs(value: bool) -> None:
++    """Sets whether contracted braille uses the table's signs for bold, italic, and underline."""
++
++    _STATE.use_emphasis_signs = value
++
++
+ def _log_brlapi_unavailable(resource: str, error: BaseException | None = None) -> None:
+     """Log why a BrlAPI resource/constructor is unavailable."""
+ 
+@@ -1023,6 +1030,57 @@ def get_default_contraction_table() -> str:
+     return _STATE.default_contraction_table or ""
+ 
+ 
++# The text attributes which can be shown using a liblouis emphasis class, paired with the name
++# of that class. Tables which lack a class get the text attributes indicator instead.
++_EMPHASIS_CLASSES: tuple[tuple[AXTextAttribute, str], ...] = (
++    (AXTextAttribute.WEIGHT, "bold"),
++    (AXTextAttribute.STYLE, "italic"),
++    (AXTextAttribute.UNDERLINE, "underline"),
++)
++
++_emphasis_typeforms: dict[str, dict[AXTextAttribute, int]] = {}
++
++
++def _get_emphasis_typeforms(table: str) -> dict[AXTextAttribute, int]:
++    """Returns the liblouis typeform for each attribute the table has an emphasis sign for."""
++
++    if table in _emphasis_typeforms:
++        return _emphasis_typeforms[table]
++
++    result: dict[AXTextAttribute, int] = {}
++    for attribute, emphasis_class in _EMPHASIS_CLASSES:
++        try:
++            typeform = LOUIS.getTypeformForEmphClass([table], emphasis_class)
++        except (AttributeError, RuntimeError):
++            typeform = 0
++        if typeform:
++            result[attribute] = typeform
++
++    tokens = ["BRAILLE: Emphasis signs in", table, ":", [a.name for a in result]]
++    debug.print_tokens(debug.LEVEL_INFO, tokens, True)
++    _emphasis_typeforms[table] = result
++    return result
++
++
++def _get_attributes_to_braille() -> list[AXTextAttribute]:
++    """Returns the text attributes the user has chosen to mark in braille."""
++
++    names = text_attribute_manager.get_manager().get_attributes_to_braille()
++    return list(filter(None, map(AXTextAttribute.from_string, names)))
++
++
++def _is_emphasized(attribute: AXTextAttribute, value: str | None) -> bool:
++    """Returns True if value is one the emphasis sign for attribute stands for."""
++
++    if not value:
++        return False
++    if attribute == AXTextAttribute.WEIGHT:
++        return value == "bold" or (value.isdigit() and int(value) > 400)
++    if attribute == AXTextAttribute.STYLE:
++        return value in ("italic", "oblique")
++    return not attribute.value_is_default(value)
++
++
+ if LOUIS:
+     _STATE.default_contraction_table = _get_default_table()
+     default_table_tokens = [
+@@ -1126,6 +1184,11 @@ class Region:
+ 
+         return "\x00" * len(self._string)
+ 
++    def _get_typeform(self, _line: str) -> list[int] | None:
++        """Returns the liblouis typeform for line, or None if no emphasis signs apply."""
++
++        return None
++
+     def reposition_cursor(self) -> bool:
+         """Recompute contracted text and cursor mapping after caret movement."""
+ 
+@@ -1164,6 +1227,7 @@ class Region:
+             contracted, in_position, out_position, cursor_position = LOUIS.translate(
+                 [self._contraction_table],
+                 line,
++                typeform=self._get_typeform(line),
+                 cursorPos=cursor_offset,
+                 mode=mode,
+             )
+@@ -1426,6 +1490,59 @@ class _AccessibleTextRegion(Region):
+ 
+         return region_mask
+ 
++    def _get_attribute_runs(self, string_length: int) -> Iterator[tuple[dict[str, str], int, int]]:
++        """Yields (attributes, start, end) for each attribute run, as indices into the text."""
++
++        offset = self._line_offset
++        line_end_offset = self._line_offset + string_length
++        while offset < line_end_offset:
++            attributes, start_offset, end_offset = AXText.get_text_attributes_at_offset(
++                self._accessible,
++                offset,
++            )
++            if end_offset <= offset:
++                break
++            offset = end_offset
++            run_start = max(start_offset - self._line_offset - self._start_offset, 0)
++            run_end = min(end_offset - self._line_offset - self._start_offset, string_length)
++            yield attributes, run_start, run_end
++
++    def _get_emphasis_signs(self) -> dict[AXTextAttribute, int]:
++        """Returns the typeform for each brailled attribute this region shows as a sign."""
++
++        if not (_STATE.use_emphasis_signs and LOUIS and self._contraction_table):
++            return {}
++
++        enabled = _get_attributes_to_braille()
++        typeforms = _get_emphasis_typeforms(self._contraction_table)
++        return {attr: typeform for attr, typeform in typeforms.items() if attr in enabled}
++
++    def _get_typeform(self, line: str) -> list[int] | None:
++        """Returns the liblouis typeform for line, or None if no emphasis signs apply."""
++
++        if not getattr(self, "_accessible", None):
++            return None
++
++        signs = self._get_emphasis_signs()
++        if not signs or AXUtilities.is_whitespace_or_empty(self._accessible):
++            return None
++
++        label_length = len(self._label)
++        typeform = [0] * len(line)
++        has_emphasis = False
++        for attributes, run_start, run_end in self._get_attribute_runs(len(line) - label_length):
++            value = 0
++            for attr, attr_typeform in signs.items():
++                if _is_emphasized(attr, attr.get_value_from_attrs(attributes)):
++                    value |= attr_typeform
++            if not value:
++                continue
++            has_emphasis = True
++            for i in range(label_length + run_start, label_length + run_end):
++                typeform[i] |= value
++
++        return typeform if has_emphasis else None
++
+     def get_attribute_mask(self) -> str:
+         """Return the attrOr mask for links, attributes, and selections."""
+ 
+@@ -1441,7 +1558,6 @@ class _AccessibleTextRegion(Region):
+             return ""
+ 
+         string_length = len(self._raw_line) - len(self._label) + len(self._zero_width_offsets)
+-        line_end_offset = self._line_offset + string_length
+         region_mask = [INDICATOR_NONE] * string_length
+ 
+         attr_indicator = _STATE.text_attributes_indicator
+@@ -1471,23 +1587,12 @@ class _AccessibleTextRegion(Region):
+             )
+ 
+         if attr_indicator:
+-            names = text_attribute_manager.get_manager().get_attributes_to_braille()
+-            enabled = list(filter(None, map(AXTextAttribute.from_string, names)))
++            enabled = _get_attributes_to_braille()
+             check_spelling = AXTextAttribute.INVALID in enabled
+-            need_paragraph_attributes = (
+-                AXTextAttribute.JUSTIFICATION in enabled or AXTextAttribute.INDENT in enabled
+-            )
+-            offset = self._line_offset
+-            while enabled and offset < line_end_offset:
+-                attributes, start_offset, end_offset = AXText.get_text_attributes_at_offset(
+-                    self._accessible,
+-                    offset,
+-                    need_paragraph_attributes=need_paragraph_attributes,
+-                )
+-                if end_offset <= offset:
+-                    break
++            # Attributes shown with the table's emphasis signs don't also get the indicator.
++            signs = self._get_emphasis_signs() if self._contracted else {}
++            for attributes, mask_start, mask_end in self._get_attribute_runs(string_length):
+                 mask = INDICATOR_NONE
+-                offset = end_offset
+                 if check_spelling and (
+                     AXUtilities.attributes_indicate_spelling_error(attributes)
+                     or AXUtilities.attributes_indicate_grammar_error(attributes)
+@@ -1495,16 +1600,13 @@ class _AccessibleTextRegion(Region):
+                     mask = attr_indicator
+                 else:
+                     for ax_text_attr in enabled:
+-                        if not ax_text_attr.value_is_default(
+-                            ax_text_attr.get_value_from_attrs(attributes)
+-                        ):
++                        value = ax_text_attr.get_value_from_attrs(attributes)
++                        if ax_text_attr in signs and _is_emphasized(ax_text_attr, value):
++                            continue
++                        if not ax_text_attr.value_is_default(value):
+                             mask = attr_indicator
+                             break
+                 if mask != INDICATOR_NONE:
+-                    mask_start = max(start_offset - self._line_offset - self._start_offset, 0)
+-                    mask_end = min(
+-                        end_offset - self._line_offset - self._start_offset, string_length
+-                    )
+                     for i in range(mask_start, mask_end):
+                         region_mask[i] |= attr_indicator
+ 
+@@ -1788,12 +1890,13 @@ class ReviewText(_AccessibleTextRegion):
+     def __init__(
+         self, accessible: Atspi.Accessible, string: str, line_offset: int, zone: TextZone
+     ) -> None:
++        # Set before contracting, which needs them to find the emphasized text.
++        self._accessible = accessible
++        self._line_offset = line_offset
+         self._zero_width_offsets = frozenset(
+             i for i, char in enumerate(string) if char == self._ZERO_WIDTH_NO_BREAK_SPACE
+         )
+         super().__init__(string.replace(self._ZERO_WIDTH_NO_BREAK_SPACE, ""), expand_on_cursor=True)
+-        self._accessible = accessible
+-        self._line_offset = line_offset
+         self._zone = zone
+ 
+     def get_zone(self) -> TextZone:
+diff --git a/src/orca/braille_presenter.py b/src/orca/braille_presenter.py
+index 6850a2674..dbf9cda00 100644
+--- a/src/orca/braille_presenter.py
++++ b/src/orca/braille_presenter.py
+@@ -1659,6 +1659,33 @@ class BraillePresenter(Extension):
+         braille.set_text_attributes_indicator(indicator.value)
+         return True
+ 
++    @gsettings_registry.get_registry().gsetting(
++        key=BrailleSettings.KEY_USE_EMPHASIS_SIGNS,
++        schema="braille",
++        gtype="b",
++        default=False,
++        summary="Use the contraction table's braille signs for bold, italic, and underline",
++    )
++    @dbus_service.getter
++    def get_use_emphasis_signs(self) -> bool:
++        """Returns whether contracted braille uses the table's signs for formatting."""
++
++        return self._get_setting(BrailleSettings.KEY_USE_EMPHASIS_SIGNS, "b", False)
++
++    @dbus_service.setter
++    def set_use_emphasis_signs(self, value: bool) -> bool:
++        """Sets whether contracted braille uses the table's signs for formatting."""
++
++        tokens = ["BRAILLE PRESENTER: Setting use emphasis signs to", value, "."]
++        debug.print_tokens(debug.LEVEL_INFO, tokens, True)
++        gsettings_registry.get_registry().set_runtime_value(
++            self._SCHEMA,
++            BrailleSettings.KEY_USE_EMPHASIS_SIGNS,
++            value,
++        )
++        braille.set_use_emphasis_signs(value)
++        return True
++
+     def is_flash_active(self) -> bool:
+         """Returns True if a flash message is currently being displayed."""
+ 
+@@ -1912,6 +1939,7 @@ class BraillePresenter(Extension):
+         braille.set_selector_indicator(self.get_selector_indicator_as_int())
+         braille.set_link_indicator(self.get_link_indicator_as_int())
+         braille.set_text_attributes_indicator(self.get_text_attributes_indicator_as_int())
++        braille.set_use_emphasis_signs(self.get_use_emphasis_signs())
+ 
+     def shutdown_braille(self) -> None:
+         """Shuts down braille."""
+diff --git a/src/orca/braille_presenter_preferences_grid.py b/src/orca/braille_presenter_preferences_grid.py
+index 7df408cd4..3354e0fa4 100644
+--- a/src/orca/braille_presenter_preferences_grid.py
++++ b/src/orca/braille_presenter_preferences_grid.py
+@@ -300,6 +300,20 @@ class BrailleDisplaySettingsPreferencesGrid(preferences_grid_base.AutoPreference
+                                 ),
+                             ),
+                         ),
++                        preferences_grid_base.PreferenceControlDoc(
++                            label=guilabels.BRAILLE_USE_EMPHASIS_SIGNS,
++                            kind="switch",
++                            summary=(
++                                "When contracted braille is enabled, controls whether bold, "
++                                "italic, and underlined text is shown with the braille signs "
++                                "defined by the contraction table, such as dots 4-5 followed "
++                                "by dot 2 for bold in Unified English Braille. Formatting the "
++                                "table has no sign for is marked with the text attributes "
++                                "indicator."
++                            ),
++                            schema="braille",
++                            key=BrailleSettings.KEY_USE_EMPHASIS_SIGNS,
++                        ),
+                     ),
+                 ),
+             ),
+@@ -407,6 +421,13 @@ class BrailleDisplaySettingsPreferencesGrid(preferences_grid_base.AutoPreference
+                 prefs_key=BrailleSettings.KEY_TEXT_ATTRIBUTES_INDICATOR,
+                 member_of=guilabels.BRAILLE_INDICATORS,
+             ),
++            preferences_grid_base.BooleanPreferenceControl(
++                label=guilabels.BRAILLE_USE_EMPHASIS_SIGNS,
++                getter=presenter.get_use_emphasis_signs,
++                setter=presenter.set_use_emphasis_signs,
++                prefs_key=BrailleSettings.KEY_USE_EMPHASIS_SIGNS,
++                member_of=guilabels.BRAILLE_INDICATORS,
++            ),
+         ]
+ 
+         super().__init__(guilabels.BRAILLE_DISPLAY_SETTINGS, controls)
+diff --git a/src/orca/braille_presenter_settings.py b/src/orca/braille_presenter_settings.py
+index 35266915e..99434b55d 100644
+--- a/src/orca/braille_presenter_settings.py
++++ b/src/orca/braille_presenter_settings.py
+@@ -100,5 +100,6 @@ class BrailleSettings:
+     KEY_ROLENAME_STYLE = "rolename-style"
+     KEY_SELECTOR_INDICATOR = "selector-indicator"
+     KEY_TEXT_ATTRIBUTES_INDICATOR = "text-attributes-indicator"
++    KEY_USE_EMPHASIS_SIGNS = "use-emphasis-signs"
+     KEY_VERBOSITY_LEVEL = "verbosity-level"
+     KEY_WORD_WRAP = "word-wrap"
+diff --git a/src/orca/guilabels.py b/src/orca/guilabels.py
+index 7e28fe670..0cab8382b 100644
+--- a/src/orca/guilabels.py
++++ b/src/orca/guilabels.py
+@@ -1446,6 +1446,15 @@ BRAILLE_SELECTION_INDICATOR = C_("Braille indicator", "Selection:")
+ # "indicator" can be chosen from among: None, Dot 7, Dot 8, Dots 7 and 8.
+ BRAILLE_TEXT_ATTRIBUTES_INDICATOR = C_("Braille indicator", "Text Attributes:")
+ 
++# Translators: This is the label for a checkbox. When checked, text which is bold,
++# italic, or underlined is shown using the braille signs for that formatting found
++# in the user's braille table (e.g. dots 4-5 followed by dot 2 for bold in Unified
++# English Braille), instead of using dots 7 and/or 8. The signs only appear when
++# contracted braille is enabled because they come from the contraction table.
++BRAILLE_USE_EMPHASIS_SIGNS = _(
++    "Use braille signs for formatting when supported (contracted braille only)"
++)
++
+ # Translators: Braille flash messages are similar in nature to notifications or
+ # announcements. They are most commonly used for Orca to communicate
+ # Orca-specific information to the user via braille, such as confirming the
+diff --git a/tests/unit_tests/test_braille.py b/tests/unit_tests/test_braille.py
+index 943d747b6..2b0cb3394 100644
+--- a/tests/unit_tests/test_braille.py
++++ b/tests/unit_tests/test_braille.py
+@@ -377,3 +377,154 @@ class TestBrailleLineRanges:
+             assert braille._STATE.enable_contracted_braille is True
+         finally:
+             braille.BRLAPI_KEY_FLG_TOGGLE_ON = original_toggle
++
++
++@pytest.mark.unit
++class TestBrailleEmphasisSigns:
++    """Tests for showing bold, italic, and underline with liblouis emphasis signs."""
++
++    TEXT = "see bold word here"
++    BOLD_RUN = (4, 8)
++
++    def _setup_dependencies(self, test_context: OrcaTestContext) -> None:
++        pytest.importorskip("louis")
++        debug_mock = test_context.Mock()
++        debug_mock.LEVEL_INFO = 800
++        platform_mock = test_context.Mock()
++        platform_mock.tablesdir = "/tmp"
++        language_utilities_mock = test_context.Mock()
++        language_utilities_mock.get_current_language_and_dialect.return_value = ("en", "")
++        test_context.patch_modules(
++            {
++                "orca.braille_monitor": test_context.Mock(),
++                "orca.braille_presenter": test_context.Mock(),
++                "orca.brltablenames": test_context.Mock(),
++                "orca.cmdnames": test_context.Mock(),
++                "orca.debug": debug_mock,
++                "orca.script_manager": test_context.Mock(),
++                "orca.text_attribute_manager": test_context.Mock(),
++                "orca.ax_event_synthesizer": test_context.Mock(),
++                "orca.ax_hypertext": test_context.Mock(),
++                "orca.ax_utilities": test_context.Mock(),
++                "orca.ax_utilities_text": test_context.Mock(),
++                "orca.orca_platform": platform_mock,
++                # The real AXTextAttribute is needed; mock what ax_text imports.
++                "orca.ax_cache_manager": test_context.Mock(),
++                "orca.ax_object": test_context.Mock(),
++                "orca.ax_utilities_role": test_context.Mock(),
++                "orca.ax_utilities_state": test_context.Mock(),
++                "orca.colornames": test_context.Mock(),
++                "orca.language_utilities": language_utilities_mock,
++                "orca.messages": test_context.Mock(),
++                "orca.object_properties": test_context.Mock(),
++                "orca.text_attribute_names": test_context.Mock(),
++            },
++        )
++
++    def _make_region(self, test_context: OrcaTestContext, table: str, brailled: list[str]):
++        from orca import braille
++
++        def get_attributes(_obj, offset):
++            start, end = self.BOLD_RUN
++            if offset < start:
++                return {}, 0, start
++            if offset < end:
++                return {"weight": "700"}, start, end
++            return {}, end, len(self.TEXT)
++
++        ax_text = test_context.Mock()
++        ax_text.get_text_attributes_at_offset.side_effect = get_attributes
++        ax_text.get_selected_ranges.return_value = []
++        test_context.patch_object(braille, "AXText", new=ax_text)
++        test_context.patch_object(
++            braille._CACHE,
++            "get_hyperlink_mask",
++            side_effect=lambda _key, calculate: calculate(),
++        )
++        braille.AXUtilities.is_whitespace_or_empty.return_value = False
++        braille.AXUtilities.is_link_descendant.return_value = False
++        braille.AXUtilities.get_all_links.return_value = []
++        braille.AXUtilities.attributes_indicate_spelling_error.return_value = False
++        braille.AXUtilities.attributes_indicate_grammar_error.return_value = False
++        manager = braille.text_attribute_manager.get_manager.return_value
++        manager.get_attributes_to_braille.return_value = brailled
++
++        region = braille.Text.__new__(braille.Text)
++        region._accessible = test_context.Mock()
++        region._line_offset = 0
++        region._start_offset = 0
++        region._label = ""
++        region._eol = ""
++        region._raw_line = self.TEXT
++        region._source_line = self.TEXT
++        region._contracted = True
++        region._contraction_table = table
++        region._caret_offset = 0
++        region._string, region._in_position, region._out_position, region._cursor_offset = (
++            region._contract_line(self.TEXT, 0, expand_on_cursor=False)
++        )
++        return region
++
++    def _translate(self, table: str, typeform: list[int] | None = None) -> str:
++        from orca import braille
++
++        return braille.LOUIS.translate([table], self.TEXT, typeform=typeform)[0]
++
++    def test_bold_uses_table_sign(self, test_context: OrcaTestContext) -> None:
++        """Bold text is passed to liblouis as emphasis when the setting is on."""
++
++        self._setup_dependencies(test_context)
++        from orca import braille
++
++        test_context.patch_object(braille._STATE, "use_emphasis_signs", new=True)
++        region = self._make_region(test_context, "en-ueb-g2.ctb", ["weight"])
++        typeform = [0] * len(self.TEXT)
++        typeform[4:8] = [braille.LOUIS.bold] * 4
++        assert region._string == self._translate("en-ueb-g2.ctb", typeform)
++        assert region._string != self._translate("en-ueb-g2.ctb")
++
++    def test_no_sign_when_setting_off(self, test_context: OrcaTestContext) -> None:
++        """Bold text is translated without emphasis when the setting is off."""
++
++        self._setup_dependencies(test_context)
++        from orca import braille
++
++        test_context.patch_object(braille._STATE, "use_emphasis_signs", new=False)
++        region = self._make_region(test_context, "en-ueb-g2.ctb", ["weight"])
++        assert region._string == self._translate("en-ueb-g2.ctb")
++
++    def test_no_sign_when_attribute_not_brailled(self, test_context: OrcaTestContext) -> None:
++        """Bold is only signed when the user marks weight in braille."""
++
++        self._setup_dependencies(test_context)
++        from orca import braille
++
++        test_context.patch_object(braille._STATE, "use_emphasis_signs", new=True)
++        region = self._make_region(test_context, "en-ueb-g2.ctb", ["style"])
++        assert region._string == self._translate("en-ueb-g2.ctb")
++
++    def test_signed_text_skips_indicator(self, test_context: OrcaTestContext) -> None:
++        """Text shown with an emphasis sign doesn't also get dots 7 and 8."""
++
++        self._setup_dependencies(test_context)
++        from orca import braille
++
++        test_context.patch_object(braille._STATE, "use_emphasis_signs", new=True)
++        test_context.patch_object(braille._STATE, "text_attributes_indicator", new=0xC0)
++        region = self._make_region(test_context, "en-ueb-g2.ctb", ["weight"])
++        assert set(region.get_attribute_mask()) == {"\x00"}
++
++    def test_table_without_sign_falls_back_to_indicator(
++        self,
++        test_context: OrcaTestContext,
++    ) -> None:
++        """A table with no bold sign gets dots 7 and 8 instead."""
++
++        self._setup_dependencies(test_context)
++        from orca import braille
++
++        test_context.patch_object(braille._STATE, "use_emphasis_signs", new=True)
++        test_context.patch_object(braille._STATE, "text_attributes_indicator", new=0xC0)
++        region = self._make_region(test_context, "es-g1.ctb", ["weight"])
++        assert region._string == self._translate("es-g1.ctb")
++        assert "\xc0" in region.get_attribute_mask()
+diff --git a/tests/unit_tests/test_braille_presenter.py b/tests/unit_tests/test_braille_presenter.py
+index 48a9dced9..d953e80a3 100644
+--- a/tests/unit_tests/test_braille_presenter.py
++++ b/tests/unit_tests/test_braille_presenter.py
+@@ -506,6 +506,7 @@ class TestBraillePreferencesGridUI:
+         guilabels_mock.BRAILLE_INDICATORS = "Indicators"
+         guilabels_mock.BRAILLE_SELECTION_INDICATOR = "Selection indicator"
+         guilabels_mock.BRAILLE_TEXT_ATTRIBUTES_INDICATOR = "Text attributes indicator"
++        guilabels_mock.BRAILLE_USE_EMPHASIS_SIGNS = "Use braille signs for formatting"
+         guilabels_mock.BRAILLE_DISPLAY_SETTINGS = "Display Settings"
+         guilabels_mock.BRAILLE_MESSAGES_ARE_PERSISTENT = "Messages are persistent"
+         guilabels_mock.BRAILLE_ENABLE_FLASH_MESSAGES = "Enable flash messages"

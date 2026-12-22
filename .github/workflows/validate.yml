@@ -1,0 +1,52 @@
+name: Validate patches
+on:
+  push:
+  pull_request:
+  schedule:
+    # Daily at 03:00 UTC — before Monday's maintenance agent run at 08:00 UTC
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+jobs:
+  # One job per patch so a failing patch is surfaced by job name in the Monday post.
+  braille-emphasis-signs:
+    name: braille-emphasis-signs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clone GNOME/orca master
+        run: git clone --depth 1 https://gitlab.gnome.org/GNOME/orca.git /tmp/orca
+      - name: Apply patch (strict, no fuzz)
+        working-directory: /tmp/orca
+        run: patch -p1 -f -g0 --no-backup-if-mismatch -F0 < "$GITHUB_WORKSPACE/braille-emphasis-signs.patch"
+
+  say-all-writer:
+    name: say-all-writer
+    runs-on: ubuntu-latest
+    needs: braille-emphasis-signs
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clone GNOME/orca master
+        run: git clone --depth 1 https://gitlab.gnome.org/GNOME/orca.git /tmp/orca
+      - name: Apply braille-emphasis-signs first (stack order)
+        working-directory: /tmp/orca
+        run: patch -p1 -f -g0 --no-backup-if-mismatch -F0 < "$GITHUB_WORKSPACE/braille-emphasis-signs.patch"
+      - name: Apply say-all-writer
+        working-directory: /tmp/orca
+        run: patch -p1 -f -g0 --no-backup-if-mismatch -F0 < "$GITHUB_WORKSPACE/say-all-writer.patch"
+
+  braille-word-wrap:
+    name: braille-word-wrap
+    runs-on: ubuntu-latest
+    needs: say-all-writer
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clone GNOME/orca master
+        run: git clone --depth 1 https://gitlab.gnome.org/GNOME/orca.git /tmp/orca
+      - name: Apply full stack
+        working-directory: /tmp/orca
+        run: |
+          set -e
+          for p in braille-emphasis-signs say-all-writer braille-word-wrap; do
+            patch -p1 -f -g0 --no-backup-if-mismatch -F0 < "$GITHUB_WORKSPACE/$p.patch"
+          done

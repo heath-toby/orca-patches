@@ -1,0 +1,108 @@
+diff --git a/src/orca/braille.py b/src/orca/braille.py
+index d2a8c27a3..69283aed4 100644
+--- a/src/orca/braille.py
++++ b/src/orca/braille.py
+@@ -195,6 +195,19 @@ del _BRLAPI_ATTR_NAMES, _BRLAPI_ATTRS
+ # TODO: Only a height of 1 is supported at this time.
+ DEFAULT_DISPLAY_SIZE = 32
+ 
++#: What separates words when computing word-wrap ranges.
++#:
++#: With contracted braille enabled, a region's string is braille dots rather
++#: than text, and the space between two words is U+2800 BRAILLE PATTERN BLANK.
++#: That is a symbol (category So), not whitespace: ``str.isspace()`` is False
++#: and ``\s`` does not match it, while ``\S`` does. So a pattern built on
++#: ``\S+`` sees a whole contracted line as one unbroken word, falls into the
++#: "subdivide long words" branch below, and splits the line at exact display
++#: width -- which is to say word wrap did nothing at all whenever contracted
++#: braille was on. Matching both kinds of blank fixes that and leaves
++#: uncontracted braille, which really does use ASCII spaces, unchanged.
++_WORD_PATTERN = re.compile(r"(^[\s\u2800]+|[^\s\u2800]+[\s\u2800]*)")
++
+ # BRLAPI priority levels if Orca should have idle, normal or high priority
+ BRLAPI_PRIORITY_IDLE = 0
+ BRLAPI_PRIORITY_DEFAULT = 50
+@@ -2041,7 +2054,7 @@ class Line:
+         # "frame      Hello". We probably should not be creating a single string which we then
+         # split into words.
+ 
+-        words = [word.span() for word in re.finditer(r"(^\s+|\S+\s*)", string)]
++        words = [word.span() for word in _WORD_PATTERN.finditer(string)]
+         ranges: list[list[int]] = []
+         span: list[int] = []
+         for start, end in words:
+diff --git a/tests/unit_tests/test_braille.py b/tests/unit_tests/test_braille.py
+index 2b0cb3394..40679f8ed 100644
+--- a/tests/unit_tests/test_braille.py
++++ b/tests/unit_tests/test_braille.py
+@@ -146,6 +146,70 @@ class TestBrailleLineRanges:
+         ranges = braille.Line._compute_ranges("    hello", -1, 40)
+         assert ranges == [[0, 9]]
+ 
++    def test_compute_ranges_contracted_braille_wraps_on_words(
++        self,
++        test_context: OrcaTestContext,
++    ) -> None:
++        """Word wrap honours U+2800, the blank between words in contracted braille.
++
++        With contracted braille on, a region's string is dots, not text, and
++        the separator is U+2800 BRAILLE PATTERN BLANK -- a symbol, not
++        whitespace. A pattern built on ``\\S+`` treats the whole line as one
++        word and splits it at exact display width, so word wrap did nothing
++        whenever contracted braille was enabled.
++        """
++
++        self._setup_dependencies(test_context)
++        from orca import braille
++
++        blank = "\u2800"
++        # "the first part of" in UEB grade 2, blanks between the words.
++        line = blank.join(["\u2820\u282e", "\u280b\u280c", "\u2810\u280f", "\u2837"])
++        ranges = braille.Line._compute_ranges(line, -1, 10)
++
++        assert ranges, "a contracted line must produce ranges"
++        for start, end in ranges:
++            assert end - start <= 10
++            assert end == len(line) or line[end - 1] == blank, (
++                f"range [{start},{end}) splits a word: {line[start:end]!r}"
++            )
++        assert "".join(line[s:e] for s, e in ranges) == line
++
++    def test_compute_ranges_uncontracted_still_uses_spaces(
++        self,
++        test_context: OrcaTestContext,
++    ) -> None:
++        """Matching U+2800 must not change plain text, which uses ASCII spaces."""
++
++        self._setup_dependencies(test_context)
++        from orca import braille
++
++        assert braille.Line._compute_ranges("Hello world", -1, 10) == [[0, 6], [6, 11]]
++        assert braille.Line._compute_ranges("    hello", -1, 40) == [[0, 9]]
++
++    def test_update_viewport_keeps_indentation_on_display(
++        self,
++        test_context: OrcaTestContext,
++    ) -> None:
++        """Keep the viewport at the line start when indentation precedes a long word."""
++
++        self._setup_dependencies(test_context)
++        from orca import braille
++
++        # Flat review reports the offset of the first word, so the cursor offset for an
++        # indented line is non-zero and the viewport is moved to that cursor's range.
++        line_string = "    -b2sums=('" + "8c4fb59e" * 16 + "'"
++        braille._clear()
++        braille._set_lines([braille.Line(braille.Region(line_string, 0))])
++
++        braille._update_viewport_for_cursor(
++            pan_to_cursor=True,
++            target_cursor_cell=0,
++            cursor_offset=4,
++            line_string=line_string,
++        )
++        assert braille._STATE.viewport[0] == 0
++
+     def test_get_region_at_cell_returns_region(self, test_context: OrcaTestContext) -> None:
+         """Return the region and offset for a given cell."""
+ 
