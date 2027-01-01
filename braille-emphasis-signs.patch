@@ -1,8 +1,8 @@
 diff --git a/docs/gsettings-schemas.md b/docs/gsettings-schemas.md
-index 53a9f55d7..b44d5a96b 100644
+index e4ca8bf..a3c0125 100644
 --- a/docs/gsettings-schemas.md
 +++ b/docs/gsettings-schemas.md
-@@ -101,6 +101,7 @@ These operations also work at the profile level:
+@@ -102,6 +102,7 @@ These operations also work at the profile level:
  | `rolename-style` | `enum`<br>`VerbosityLevel` | `'verbose'` | Braille rolename style (brief, verbose) |
  | `selector-indicator` | `enum`<br>`BrailleIndicator` | `'dots78'` | Braille selector indicator style (none, dot7, dot8, dots78) |
  | `text-attributes-indicator` | `enum`<br>`BrailleIndicator` | `'none'` | Braille text attributes indicator style (none, dot7, dot8, dots78) |
@@ -11,7 +11,7 @@ index 53a9f55d7..b44d5a96b 100644
  | `word-wrap` | `b` | `false` | Enable braille word wrap |
  
 diff --git a/docs/remote-controller-commands.md b/docs/remote-controller-commands.md
-index 67a3586b1..45762cdd3 100644
+index 4d11300..be0ae82 100644
 --- a/docs/remote-controller-commands.md
 +++ b/docs/remote-controller-commands.md
 @@ -75,6 +75,7 @@ These commands are available directly on the main service object at `/org/gnome/
@@ -23,7 +23,7 @@ index 67a3586b1..45762cdd3 100644
  - **`WordWrapIsEnabled`** (`b`, read/write): Whether braille word wrap is enabled.
  
 diff --git a/help/C/features_braille_display_settings.page b/help/C/features_braille_display_settings.page
-index fe957c476..a60d89321 100644
+index fe957c4..a60d893 100644
 --- a/help/C/features_braille_display_settings.page
 +++ b/help/C/features_braille_display_settings.page
 @@ -102,6 +102,15 @@
@@ -43,10 +43,10 @@ index fe957c476..a60d89321 100644
        </item>
      </list>
 diff --git a/src/orca/braille.py b/src/orca/braille.py
-index 0b93144d2..d2a8c27a3 100644
+index 5b50896..71e9150 100644
 --- a/src/orca/braille.py
 +++ b/src/orca/braille.py
-@@ -376,6 +376,7 @@ class _BrailleState:
+@@ -361,6 +361,7 @@ class _BrailleState:
      selector_indicator: int = 0xC0  # dots 7 and 8
      link_indicator: int = 0xC0  # dots 7 and 8
      text_attributes_indicator: int = 0x00  # none
@@ -54,7 +54,7 @@ index 0b93144d2..d2a8c27a3 100644
  
  
  _STATE = _BrailleState(brlapi_available=_BRLAPI_AVAILABLE)
-@@ -460,6 +461,12 @@ def set_text_attributes_indicator(value: int) -> None:
+@@ -445,6 +446,12 @@ def set_text_attributes_indicator(value: int) -> None:
      _STATE.text_attributes_indicator = value
  
  
@@ -67,7 +67,7 @@ index 0b93144d2..d2a8c27a3 100644
  def _log_brlapi_unavailable(resource: str, error: BaseException | None = None) -> None:
      """Log why a BrlAPI resource/constructor is unavailable."""
  
-@@ -1023,6 +1030,57 @@ def get_default_contraction_table() -> str:
+@@ -1008,6 +1015,57 @@ def get_default_contraction_table() -> str:
      return _STATE.default_contraction_table or ""
  
  
@@ -125,7 +125,7 @@ index 0b93144d2..d2a8c27a3 100644
  if LOUIS:
      _STATE.default_contraction_table = _get_default_table()
      default_table_tokens = [
-@@ -1126,6 +1184,11 @@ class Region:
+@@ -1111,6 +1169,11 @@ class Region:
  
          return "\x00" * len(self._string)
  
@@ -137,7 +137,7 @@ index 0b93144d2..d2a8c27a3 100644
      def reposition_cursor(self) -> bool:
          """Recompute contracted text and cursor mapping after caret movement."""
  
-@@ -1164,6 +1227,7 @@ class Region:
+@@ -1149,6 +1212,7 @@ class Region:
              contracted, in_position, out_position, cursor_position = LOUIS.translate(
                  [self._contraction_table],
                  line,
@@ -145,7 +145,7 @@ index 0b93144d2..d2a8c27a3 100644
                  cursorPos=cursor_offset,
                  mode=mode,
              )
-@@ -1426,6 +1490,59 @@ class _AccessibleTextRegion(Region):
+@@ -1411,6 +1475,59 @@ class _AccessibleTextRegion(Region):
  
          return region_mask
  
@@ -205,15 +205,7 @@ index 0b93144d2..d2a8c27a3 100644
      def get_attribute_mask(self) -> str:
          """Return the attrOr mask for links, attributes, and selections."""
  
-@@ -1441,7 +1558,6 @@ class _AccessibleTextRegion(Region):
-             return ""
- 
-         string_length = len(self._raw_line) - len(self._label) + len(self._zero_width_offsets)
--        line_end_offset = self._line_offset + string_length
-         region_mask = [INDICATOR_NONE] * string_length
- 
-         attr_indicator = _STATE.text_attributes_indicator
-@@ -1471,23 +1587,12 @@ class _AccessibleTextRegion(Region):
+@@ -1456,24 +1573,12 @@ class _AccessibleTextRegion(Region):
              )
  
          if attr_indicator:
@@ -224,8 +216,9 @@ index 0b93144d2..d2a8c27a3 100644
 -            need_paragraph_attributes = (
 -                AXTextAttribute.JUSTIFICATION in enabled or AXTextAttribute.INDENT in enabled
 -            )
--            offset = self._line_offset
--            while enabled and offset < line_end_offset:
+-            offset = region_start
+-            region_end = region_start + string_length
+-            while enabled and offset < region_end:
 -                attributes, start_offset, end_offset = AXText.get_text_attributes_at_offset(
 -                    self._accessible,
 -                    offset,
@@ -241,7 +234,7 @@ index 0b93144d2..d2a8c27a3 100644
                  if check_spelling and (
                      AXUtilities.attributes_indicate_spelling_error(attributes)
                      or AXUtilities.attributes_indicate_grammar_error(attributes)
-@@ -1495,16 +1600,13 @@ class _AccessibleTextRegion(Region):
+@@ -1481,14 +1586,13 @@ class _AccessibleTextRegion(Region):
                      mask = attr_indicator
                  else:
                      for ax_text_attr in enabled:
@@ -255,14 +248,12 @@ index 0b93144d2..d2a8c27a3 100644
                              mask = attr_indicator
                              break
                  if mask != INDICATOR_NONE:
--                    mask_start = max(start_offset - self._line_offset - self._start_offset, 0)
--                    mask_end = min(
--                        end_offset - self._line_offset - self._start_offset, string_length
--                    )
+-                    mask_start = max(start_offset - region_start, 0)
+-                    mask_end = min(end_offset - region_start, string_length)
                      for i in range(mask_start, mask_end):
                          region_mask[i] |= attr_indicator
  
-@@ -1788,12 +1890,13 @@ class ReviewText(_AccessibleTextRegion):
+@@ -1777,12 +1881,13 @@ class ReviewText(_AccessibleTextRegion):
      def __init__(
          self, accessible: Atspi.Accessible, string: str, line_offset: int, zone: TextZone
      ) -> None:
@@ -279,10 +270,10 @@ index 0b93144d2..d2a8c27a3 100644
  
      def get_zone(self) -> TextZone:
 diff --git a/src/orca/braille_presenter.py b/src/orca/braille_presenter.py
-index 6850a2674..dbf9cda00 100644
+index 087db58..edb5100 100644
 --- a/src/orca/braille_presenter.py
 +++ b/src/orca/braille_presenter.py
-@@ -1659,6 +1659,33 @@ class BraillePresenter(Extension):
+@@ -1629,6 +1629,33 @@ class BraillePresenter(Extension):
          braille.set_text_attributes_indicator(indicator.value)
          return True
  
@@ -316,7 +307,7 @@ index 6850a2674..dbf9cda00 100644
      def is_flash_active(self) -> bool:
          """Returns True if a flash message is currently being displayed."""
  
-@@ -1912,6 +1939,7 @@ class BraillePresenter(Extension):
+@@ -1882,6 +1909,7 @@ class BraillePresenter(Extension):
          braille.set_selector_indicator(self.get_selector_indicator_as_int())
          braille.set_link_indicator(self.get_link_indicator_as_int())
          braille.set_text_attributes_indicator(self.get_text_attributes_indicator_as_int())
@@ -325,7 +316,7 @@ index 6850a2674..dbf9cda00 100644
      def shutdown_braille(self) -> None:
          """Shuts down braille."""
 diff --git a/src/orca/braille_presenter_preferences_grid.py b/src/orca/braille_presenter_preferences_grid.py
-index 7df408cd4..3354e0fa4 100644
+index 1a01ddd..bfd3f17 100644
 --- a/src/orca/braille_presenter_preferences_grid.py
 +++ b/src/orca/braille_presenter_preferences_grid.py
 @@ -300,6 +300,20 @@ class BrailleDisplaySettingsPreferencesGrid(preferences_grid_base.AutoPreference
@@ -364,7 +355,7 @@ index 7df408cd4..3354e0fa4 100644
  
          super().__init__(guilabels.BRAILLE_DISPLAY_SETTINGS, controls)
 diff --git a/src/orca/braille_presenter_settings.py b/src/orca/braille_presenter_settings.py
-index 35266915e..99434b55d 100644
+index 3526691..99434b5 100644
 --- a/src/orca/braille_presenter_settings.py
 +++ b/src/orca/braille_presenter_settings.py
 @@ -100,5 +100,6 @@ class BrailleSettings:
@@ -375,10 +366,10 @@ index 35266915e..99434b55d 100644
      KEY_VERBOSITY_LEVEL = "verbosity-level"
      KEY_WORD_WRAP = "word-wrap"
 diff --git a/src/orca/guilabels.py b/src/orca/guilabels.py
-index 7e28fe670..0cab8382b 100644
+index f6b5de7..1baff97 100644
 --- a/src/orca/guilabels.py
 +++ b/src/orca/guilabels.py
-@@ -1446,6 +1446,15 @@ BRAILLE_SELECTION_INDICATOR = C_("Braille indicator", "Selection:")
+@@ -1453,6 +1453,15 @@ BRAILLE_SELECTION_INDICATOR = C_("Braille indicator", "Selection:")
  # "indicator" can be chosen from among: None, Dot 7, Dot 8, Dots 7 and 8.
  BRAILLE_TEXT_ATTRIBUTES_INDICATOR = C_("Braille indicator", "Text Attributes:")
  
@@ -395,10 +386,10 @@ index 7e28fe670..0cab8382b 100644
  # announcements. They are most commonly used for Orca to communicate
  # Orca-specific information to the user via braille, such as confirming the
 diff --git a/tests/unit_tests/test_braille.py b/tests/unit_tests/test_braille.py
-index 943d747b6..2b0cb3394 100644
+index 77bb0b6..757d7b1 100644
 --- a/tests/unit_tests/test_braille.py
 +++ b/tests/unit_tests/test_braille.py
-@@ -377,3 +377,154 @@ class TestBrailleLineRanges:
+@@ -360,3 +360,154 @@ class TestBrailleLineRanges:
              assert braille._STATE.enable_contracted_braille is True
          finally:
              braille.BRLAPI_KEY_FLG_TOGGLE_ON = original_toggle
@@ -554,7 +545,7 @@ index 943d747b6..2b0cb3394 100644
 +        assert region._string == self._translate("es-g1.ctb")
 +        assert "\xc0" in region.get_attribute_mask()
 diff --git a/tests/unit_tests/test_braille_presenter.py b/tests/unit_tests/test_braille_presenter.py
-index 48a9dced9..d953e80a3 100644
+index 48a9dce..d953e80 100644
 --- a/tests/unit_tests/test_braille_presenter.py
 +++ b/tests/unit_tests/test_braille_presenter.py
 @@ -506,6 +506,7 @@ class TestBraillePreferencesGridUI:
